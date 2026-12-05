@@ -3,12 +3,12 @@ $compiler = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 if (!(Test-Path -LiteralPath $compiler)) { throw 'Windows .NET Framework 64-bit compiler is unavailable.' }
 $output = Join-Path $PSScriptRoot 'GpuPowerTray.exe'
 $hostBinary = Join-Path $PSScriptRoot 'GaryMixerPowerHost.exe'
-$sources = 'Program.cs', 'Gpu.cs', 'MainWindow.cs' | ForEach-Object { Join-Path $PSScriptRoot $_ }
+$sources = 'Program.cs', 'Gpu.cs', 'NvidiaPowerPolicy.cs', 'MainWindow.cs' | ForEach-Object { Join-Path $PSScriptRoot $_ }
 $framework = Split-Path $compiler
 $wpf = 'WindowsBase.dll', 'PresentationCore.dll', 'PresentationFramework.dll' | ForEach-Object { "/reference:$framework\WPF\$_" }
 $common = @('/nologo', '/target:winexe', '/platform:x64', '/optimize+', '/codepage:65001',
     "/win32manifest:$(Join-Path $PSScriptRoot 'app.manifest')")
-& $compiler @common "/out:$hostBinary" "/resource:$(Join-Path $PSScriptRoot 'Broker.ps1'),Broker.ps1" (Join-Path $PSScriptRoot 'PowerHost.cs')
+& $compiler @common "/out:$hostBinary" (Join-Path $PSScriptRoot 'PowerHost.cs') (Join-Path $PSScriptRoot 'NvidiaPowerPolicy.cs')
 if ($LASTEXITCODE -ne 0) { throw 'Background host build failed.' }
 $options = $common + @(
     '/reference:System.Windows.Forms.dll', '/reference:System.Drawing.dll', '/reference:System.Core.dll',

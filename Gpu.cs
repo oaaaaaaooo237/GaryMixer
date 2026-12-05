@@ -21,6 +21,17 @@ internal sealed class Gpu
         Name = row[0]; Uuid = row[1];
         Draw = Number(row[2]); Limit = Number(row[3]); Effective = Number(row[4]);
         Default = Number(row[5]); Minimum = Number(row[6]); Maximum = Number(row[7]);
+        if (!Adjustable)
+        {
+            var range = NvidiaPowerPolicy.Read(Uuid);
+            if (range != null)
+            {
+                Limit = range.Current;
+                Minimum = range.Minimum;
+                Default = range.Default;
+                Maximum = range.Maximum;
+            }
+        }
         FanPercent = Number(row[8]); Fan = FanReader.Read(Uuid);
         Used = Number(row[9]); Total = Number(row[10]); Utilization = Number(row[11]); Temperature = Number(row[12]);
     }
