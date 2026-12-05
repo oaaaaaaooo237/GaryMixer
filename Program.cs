@@ -4,6 +4,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
 using System.Reflection;
 using System.Runtime.InteropServices;
@@ -16,7 +17,7 @@ using System.Windows.Forms;
 [assembly: AssemblyTitle("Gary调音台")]
 [assembly: AssemblyDescription("NVIDIA GPU power limits and monitoring")]
 [assembly: AssemblyProduct("Gary调音台")]
-[assembly: AssemblyVersion("1.0.1.0")]
+[assembly: AssemblyVersion("1.0.2.0")]
 
 internal static class Program
 {
@@ -49,6 +50,15 @@ internal static class Program
                         gpu.Minimum, gpu.Maximum, gpu.Default, gpu.FanPercent, gpu.Used, gpu.Total,
                         gpu.Utilization, gpu.Temperature, gpu.Fan, gpu.Adjustable }.Select(value => Convert.ToString(value, Gpu.Invariant))));
             }
+            else if (args.Length == 2 && args[0] == "--read-power" && Gpu.UuidPattern.IsMatch(args[1]))
+            {
+                var gpu = Gpu.Read().SingleOrDefault(card =>
+                    string.Equals(card.Uuid, args[1], StringComparison.OrdinalIgnoreCase));
+                if (gpu == null || !gpu.Adjustable)
+                    throw new InvalidOperationException("驱动未报告可用的功率调整范围。");
+                Console.WriteLine(string.Format(Gpu.Invariant, "{0:G29},{1:G29},{2:G29}",
+                    gpu.Limit.Value, gpu.Minimum.Value, gpu.Maximum.Value));
+            }
             else if (args.Length == 1 && args[0] == "--enable") Broker.Enable();
             else if (args.Length == 1 && args[0] == "--disable") Broker.Configure(false);
             else if ((args.Length == 2 || args.Length == 3 || args.Length == 4) && args[0] == "--preview")
@@ -57,7 +67,8 @@ internal static class Program
                     MainWindow.Run(false, open, args[1], args.Length >= 3 ? int.Parse(args[2], Gpu.Invariant) : 96,
                         args.Length == 4 && args[3] == "--startup-panel");
             }
-            else if ((args.Length == 2 || args.Length == 3) && args[0] == "--set")
+            else if ((args.Length == 2 || args.Length == 3) &&
+                (args[0] == "--set" || args[0] == "--set-with-confirmation"))
             {
                 var cards = Gpu.Read().Where(gpu => gpu.Adjustable).ToList();
                 var card = args.Length == 3 ? cards.SingleOrDefault(gpu => gpu.Uuid == args[2]) : cards.SingleOrDefault();
@@ -69,7 +80,9 @@ internal static class Program
                     if (!int.TryParse(args[1], NumberStyles.None, Gpu.Invariant, out watts)) throw new ArgumentException("Expected watts or default.");
                     target = watts;
                 }
-                Console.WriteLine("{0} W", Broker.Apply(card, target));
+                decimal actual = args[0] == "--set" ? Broker.Apply(card, target) :
+                    Broker.ApplyWithConfirmation(card, target);
+                Console.WriteLine("{0} W", actual);
             }
             else throw new ArgumentException("Usage: --read | --set <watts|default> [GPU-uuid] | --enable | --disable");
             return 0;
@@ -156,6 +169,19 @@ internal static class Broker
         }
     }
 
+    private static string CompressedHost()
+    {
+        using (var output = new MemoryStream())
+        {
+            using (var compressor = new GZipStream(output, CompressionMode.Compress, true))
+            {
+                byte[] host = ReadHost();
+                compressor.Write(host, 0, host.Length);
+            }
+            return Convert.ToBase64String(output.ToArray());
+        }
+    }
+
     private static dynamic Scheduler()
     {
         var type = Type.GetTypeFromProgID("Schedule.Service", true);
@@ -183,7 +209,8 @@ internal static class Broker
             throw new InvalidOperationException("后台权限任务未就绪。");
         dynamic action = actions.Item(1);
         if (!string.Equals((string)action.Path, HostPath, StringComparison.OrdinalIgnoreCase)
-            || !string.IsNullOrEmpty((string)action.Arguments) || !File.Exists(HostPath))
+            || !string.Equals((string)action.Arguments, "$(Arg0)", StringComparison.Ordinal)
+            || !File.Exists(HostPath))
             throw new InvalidOperationException("后台权限任务需要重新配置。");
         using (var sha = SHA256.Create())
         using (var host = File.OpenRead(HostPath))
@@ -204,7 +231,10 @@ internal static class Broker
             "[void][IO.Directory]::CreateDirectory($hostFolder)\n" +
             "$staged = [IO.Path]::Combine($hostFolder, [guid]::NewGuid().ToString('N') + '.tmp')\n" +
             "try {\n" +
-            "  [IO.File]::WriteAllBytes($staged, [Convert]::FromBase64String('" + Convert.ToBase64String(ReadHost()) + "'))\n" +
+            "  $compressed = [IO.MemoryStream]::new([Convert]::FromBase64String('" + CompressedHost() + "'))\n" +
+            "  $stream = [IO.Compression.GZipStream]::new($compressed, [IO.Compression.CompressionMode]::Decompress)\n" +
+            "  $destination = [IO.File]::Open($staged, [IO.FileMode]::CreateNew)\n" +
+            "  try { $stream.CopyTo($destination) } finally { $destination.Dispose(); $stream.Dispose() }\n" +
             "  if ([IO.File]::Exists($hostFile)) { [IO.File]::Replace($staged, $hostFile, [NullString]::Value) } else { [IO.File]::Move($staged, $hostFile) }\n" +
             "} finally { if ([IO.File]::Exists($staged)) { [IO.File]::Delete($staged) } }\n" +
             "$definition = $scheduler.NewTask(0)\n" +
@@ -214,6 +244,7 @@ internal static class Broker
             "$definition.Settings.ExecutionTimeLimit = 'PT25S'\n$definition.Settings.MultipleInstances = 2\n" +
             "$action = $definition.Actions.Create(0)\n$action.Path = $hostFile\n" +
             "$action.WorkingDirectory = [Environment]::SystemDirectory\n" +
+            "$action.Arguments = '$" + "(Arg0)'\n" +
             "try { $null = $folder.RegisterTaskDefinition('" + TaskName + "', $definition, 6, $user, $null, 3, $null) } catch { exit 8 }" :
             "try { $folder.DeleteTask('" + TaskName + "', 0) } catch { if ($_.Exception.HResult -ne -2147024894) { throw } }\n" +
             "if ([IO.File]::Exists($hostFile)) {\n" +
@@ -226,6 +257,14 @@ internal static class Broker
             "$env:Path = [Environment]::SystemDirectory\n" +
             "$env:PSModulePath = [IO.Path]::Combine([Environment]::SystemDirectory, 'WindowsPowerShell\\v1.0\\Modules')\n" +
             "$scheduler = New-Object -ComObject Schedule.Service\n$scheduler.Connect()\n$folder = $scheduler.GetFolder('\\')\n" + location + command;
+        int result = RunWithAdministrator(script);
+        if (result != 0)
+            throw new InvalidOperationException("后台权限配置失败（" + result + "）。请使用当前 Windows 账户的管理员权限。");
+        if (enabled && !IsReady()) throw new InvalidOperationException("Windows 已注册任务，但当前会话无法触发它。");
+    }
+
+    private static int RunWithAdministrator(string script)
+    {
         bool elevated = IsElevated();
         var options = new ProcessStartInfo(PowerShell, PowerShellFlags + Encoded(script)) {
             UseShellExecute = !elevated, Verb = elevated ? "" : "runas", WindowStyle = ProcessWindowStyle.Hidden,
@@ -237,8 +276,7 @@ internal static class Broker
             using (var process = Process.Start(options))
             {
                 process.WaitForExit();
-                if (process.ExitCode != 0)
-                    throw new InvalidOperationException("后台权限配置失败（" + process.ExitCode + "）。请使用当前 Windows 账户的管理员权限。");
+                return process.ExitCode;
             }
         }
         catch (Win32Exception error)
@@ -246,7 +284,6 @@ internal static class Broker
             if (error.NativeErrorCode == 1223) throw new InvalidOperationException("已取消管理员授权。");
             throw;
         }
-        if (enabled && !IsReady()) throw new InvalidOperationException("Windows 已注册任务，但当前会话无法触发它。");
     }
 
     internal static bool IsElevated()
@@ -255,11 +292,50 @@ internal static class Broker
             return new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
     }
 
-    internal static decimal Apply(Gpu gpu, int? watts)
+    private static decimal ExpectedLimit(Gpu gpu, int? watts)
     {
         decimal? expected = watts.HasValue ? watts.Value : gpu.Default;
         if (!gpu.Adjustable || !expected.HasValue || expected < gpu.Minimum || expected > gpu.Maximum)
             throw new ArgumentOutOfRangeException("watts", "目标瓦数超出驱动允许范围。");
+        return expected.Value;
+    }
+
+    private static decimal VerifyLimit(Gpu gpu, decimal expected)
+    {
+        var actual = Gpu.Read().SingleOrDefault(card => card.Uuid == gpu.Uuid);
+        if (actual == null || actual.Limit != expected)
+            throw new InvalidOperationException("读回的功率上限与目标不符。");
+        return actual.Limit.Value;
+    }
+
+    private static string Request(Gpu gpu, int? watts)
+    {
+        string value = watts.HasValue ? watts.Value.ToString(Gpu.Invariant) : "default";
+        return Guid.NewGuid().ToString("N") + "|" + gpu.Uuid + "|" + value;
+    }
+
+    internal static decimal ApplyWithConfirmation(Gpu gpu, int? watts)
+    {
+        decimal expected = ExpectedLimit(gpu, watts);
+        // Use the same embedded broker without installing an unattended task.
+        // The elevated process loads only bytes from the already verified helper.
+        string script = "$ErrorActionPreference = 'Stop'\n$PSModuleAutoLoadingPreference = 'None'\n" +
+            "$compressed = [IO.MemoryStream]::new([Convert]::FromBase64String('" + CompressedHost() + "'))\n" +
+            "$stream = [IO.Compression.GZipStream]::new($compressed, [IO.Compression.CompressionMode]::Decompress)\n" +
+            "$destination = [IO.MemoryStream]::new()\n" +
+            "try { $stream.CopyTo($destination) } finally { $stream.Dispose() }\n" +
+            "$main = [Reflection.Assembly]::Load($destination.ToArray()).EntryPoint\n" +
+            "$arguments = [object[]]::new(1)\n" +
+            "$arguments[0] = [string[]]@('" + Request(gpu, watts) + "')\n" +
+            "exit [int]$main.Invoke($null, $arguments)\n";
+        int result = RunWithAdministrator(script);
+        if (result != 0) throw new InvalidOperationException(ApplyError(result));
+        return VerifyLimit(gpu, expected);
+    }
+
+    internal static decimal Apply(Gpu gpu, int? watts)
+    {
+        decimal expected = ExpectedLimit(gpu, watts);
 
         using (var gate = new Mutex(false, @"Global\GpuPowerTray.Apply." + Sid))
         {
@@ -274,27 +350,21 @@ internal static class Broker
                 catch (FileNotFoundException) { throw new InvalidOperationException("请先启用免弹窗设置。"); }
                 catch (DirectoryNotFoundException) { throw new InvalidOperationException("当前会话无法访问 Windows 任务计划程序。"); }
                 if ((int)task.GetInstances(0).Count != 0) throw new InvalidOperationException("后台任务正在运行，请稍后再试。");
-                string value = watts.HasValue ? watts.Value.ToString(Gpu.Invariant) : "default";
-                Settings.Write("Request", Guid.NewGuid().ToString("N") + "|" + gpu.Uuid + "|" + value);
-                try
+                DateTime previousRun = task.LastRunTime;
+                // Task Scheduler substitutes this single, validated argument
+                // directly into the protected executable's command line.
+                task.Run(Request(gpu, watts));
+                var clock = Stopwatch.StartNew();
+                while (clock.ElapsedMilliseconds < 30000)
                 {
-                    task.Run(null);
-                    var clock = Stopwatch.StartNew();
-                    while (clock.ElapsedMilliseconds < 30000)
-                    {
-                        Thread.Sleep(150);
-                        if ((int)task.GetInstances(0).Count != 0) continue;
-                        int result = (int)task.LastTaskResult;
-                        if (result == Running) continue;
-                        if (result != 0) throw new InvalidOperationException(ApplyError(result));
-                        var actual = Gpu.Read().FirstOrDefault(card => card.Uuid == gpu.Uuid);
-                        if (actual == null || actual.Limit != expected)
-                            throw new InvalidOperationException("读回的功率上限与目标不符。");
-                        return actual.Limit.Value;
-                    }
-                    throw new TimeoutException("后台任务超时。请查看当前功率上限。");
+                    Thread.Sleep(150);
+                    if ((DateTime)task.LastRunTime == previousRun || (int)task.GetInstances(0).Count != 0) continue;
+                    int result = (int)task.LastTaskResult;
+                    if (result == Running) continue;
+                    if (result != 0) throw new InvalidOperationException(ApplyError(result));
+                    return VerifyLimit(gpu, expected);
                 }
-                finally { Settings.Write("Request", null); }
+                throw new TimeoutException("后台任务超时。请查看当前功率上限。");
             }
             finally { gate.ReleaseMutex(); }
         }
